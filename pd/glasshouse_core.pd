@@ -1,4 +1,4 @@
-#N canvas 0 38 1512 846 12;
+#N canvas 0 38 1512 844 12;
 #X msg 78 50 devices;
 #X msg 203 50 close;
 #X obj 261 73 r \$0-comctl;
@@ -148,6 +148,18 @@
 #X obj 1036 310 cnv 5 410 1 empty empty empty 20 12 0 12 #e0e0e0 #404040 0;
 #X obj 1037 510 cnv 5 410 1 empty empty empty 20 12 0 12 #e0e0e0 #404040 0;
 #X obj 1036 712 cnv 5 410 1 empty empty empty 20 12 0 12 #e0e0e0 #404040 0;
+#X obj 100 499 tgl 19 0 empty empty LIGHT\ OFF 0 -10 0 12 #fcfcfc #000000 #000000 0 1;
+#X msg 100 526 print 0c\$1w;
+#X obj 100 553 s \$0-comctl;
+#X obj 223 499 tgl 19 0 empty empty FAN\ OFF 0 -10 0 12 #fcfcfc #000000 #000000 0 1;
+#X obj 223 553 s \$0-comctl;
+#X obj 351 499 tgl 19 0 empty empty VALVE\ OFF 0 -10 0 12 #fcfcfc #000000 #000000 0 1;
+#X obj 351 553 s \$0-comctl;
+#X obj 474 499 tgl 19 0 empty empty PTC\ OFF 0 -10 0 12 #fcfcfc #000000 #000000 0 1;
+#X obj 474 553 s \$0-comctl;
+#X msg 223 526 print 1c\$1w;
+#X msg 351 526 print 2c\$1w;
+#X msg 474 526 print 3c\$1w;
 #X connect 0 0 9 0;
 #X connect 1 0 9 0;
 #X connect 2 0 9 0;
@@ -180,3 +192,11 @@
 #X connect 46 0 12 0;
 #X connect 47 0 25 0;
 #X connect 52 0 51 0;
+#X connect 57 0 58 0;
+#X connect 58 0 59 0;
+#X connect 60 0 66 0;
+#X connect 62 0 67 0;
+#X connect 64 0 68 0;
+#X connect 66 0 61 0;
+#X connect 67 0 63 0;
+#X connect 68 0 65 0;

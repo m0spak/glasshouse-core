@@ -1,6 +1,11 @@
 /*
  * Glasshouse Core Project
- * Features: RTC Day/Night Scheduling, PTC Heater Control, and Pure Data Logging
+ *
+ * Control : Light (RTC schedule), Fan (CO2/temperature), Valve (soil),
+ *           PTC heater (temperature hysteresis)
+ * Override: PD sends "0c1w" → channel 0, mode OFF
+ *           PD sends "0c0w" → channel 0, mode AUTO
+ * Log out : "YYYY-MM-DDTHH:MM:SS ssm temp co2 hum soil"
  */
 
 #include <Wire.h>
@@ -9,198 +14,225 @@
 #include "RTClib.h"
 #include <avr/sleep.h>
 
-/* ---------- DEFINES ---------- */
 #ifdef NO_ERROR
 #undef NO_ERROR
 #endif
 #define NO_ERROR 0
 
-// Relay channels
-const uint8_t LIGHT_CH = 0;
-const uint8_t FAN_CH   = 1;
-const uint8_t VALVE_CH = 2;
-const uint8_t PTC_CH   = 3;
+/* ---------- RELAY CHANNELS ---------- */
+enum Channel : uint8_t { CH_LIGHT = 0, CH_FAN, CH_VALVE, CH_PTC, CH_COUNT };
 
-// Soil sensor pin
+/* ---------- PINS ---------- */
 const uint8_t SOIL_PIN = A0;
 
-// Calibration
-const int CO2_CONC_LIM   = 1200;
-const float TEMP_HIGH_LIM = 26.0;
-const float TEMP_LOW_LIM  = 22.0;  // PTC hysteresis lower limit
-const int MSTR_AIR_VAL   = 520;
-const int MSTR_WATER_VAL = 235;
-const int MSTR_DRY_TH    = 35; // %
+/* ---------- LIMITS ---------- */
+const int   CO2_LIMIT        = 1200;
+const float TEMP_HIGH        = 26.0f;   // fan ON above this
+const float TEMP_LOW         = 22.0f;   // PTC ON below this
+const float PTC_HYSTERESIS   = 1.0f;    // PTC OFF above TEMP_LOW + this
+const int   SOIL_AIR_VALUE   = 520;
+const int   SOIL_WATER_VALUE = 235;
+const int   SOIL_DRY_PERCENT = 35;
 
 /* ---------- TIMING ---------- */
-const unsigned long SAMPLE_INTERVAL = 5000UL;
-unsigned long lastSampleTime = 0;
-
-// Valve timing
-int8_t valveState = 0; // 0=IDLE, 1=ON, -1=LOCKOUT
-unsigned long valveStartTime = 0;
-const unsigned long VALVE_ON_TIME   = 5000UL; // 5 sec
-const unsigned long VALVE_LOCK_TIME = 120000UL; // 120 sec
-
-// Fan state
-uint8_t fanState = 0;
-int lastFanState = -1;
-
-// Valve relay state
-int lastValveRelay = -1;
-
-// PTC relay state
-bool ptcState = false;
-bool lastPTCState = false;
+const unsigned long SAMPLE_MS     = 5000UL;
+const unsigned long VALVE_ON_MS   = 5000UL;
+const unsigned long VALVE_WAIT_MS = 120000UL;
+unsigned long lastSampleMs = 0;
 
 /* ---------- LIGHT SCHEDULE ---------- */
-RTC_DS3231 rtc;
+const uint8_t LIGHT_ON_HOUR  = 7;
+const uint8_t LIGHT_OFF_HOUR = 19;
 
-const uint8_t LIGHT_ON_HOUR  = 7;   // 07:00 AM
-const uint8_t LIGHT_OFF_HOUR = 19;  // 07:00 PM
-bool lightState = false;
-bool lastLightState = false;
+/* ---------- VALVE STATES ---------- */
+enum ValveStep : int8_t { V_IDLE = 0, V_OPEN = 1, V_WAIT = -1 };
+ValveStep     valveStep   = V_IDLE;
+unsigned long valveMarkMs = 0;
+
+/* ---------- DESIRED OUTPUT (one per channel) ---------- */
+uint8_t desired[CH_COUNT]  = {0, 0, 0, 0};   // what control logic wants
+uint8_t current[CH_COUNT]  = {0, 0, 0, 0};   // what relay is actually set to
+bool    firstWrite         = true;            // force all relays on first pass
+
+/* ---------- MANUAL OVERRIDE ---------- */
+const uint8_t MODE_AUTO = 0;
+const uint8_t MODE_OFF  = 1;
+uint8_t mode[CH_COUNT]  = {0, 0, 0, 0};
+
+/* ---------- SERIAL COMMAND PARSER ---------- */
+uint8_t cmdValue   = 0;
+uint8_t cmdChannel = 0;
 
 /* ---------- OBJECTS ---------- */
-SensirionI2cScd4x sensor;
-UNIT_4RELAY relay;
-static int16_t error;
+RTC_DS3231       rtc;
+SensirionI2cScd4x scd4x;
+UNIT_4RELAY      relay;
 
-/* ---------- LOW POWER SLEEP ---------- */
+/* ========== HELPERS ========== */
+
 void lowPowerSleep() {
-    set_sleep_mode(SLEEP_MODE_IDLE);  // timers + I2C still run
+    set_sleep_mode(SLEEP_MODE_IDLE);
     sleep_enable();
     sleep_mode();
     sleep_disable();
 }
 
-/* ---------- SETUP ---------- */
+/* --- Serial command: "0c1w" = select ch 0, set mode OFF --- */
+void handleSerial() {
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c >= '0' && c <= '9') {
+            cmdValue = cmdValue * 10 + (c - '0');
+        } else {
+            if (c == 'c' && cmdValue < CH_COUNT) cmdChannel = cmdValue;
+            if (c == 'w' && cmdChannel < CH_COUNT) {
+                mode[cmdChannel] = (cmdValue != 0) ? MODE_OFF : MODE_AUTO;
+                if (mode[cmdChannel] == MODE_OFF) {
+                    relay.relayWrite(cmdChannel, 0);
+                    current[cmdChannel] = 0;
+                }
+            }
+            cmdValue = 0;
+        }
+    }
+}
+
+/* --- Control logic --- */
+
+void updateLight(const DateTime& t) {
+    desired[CH_LIGHT] = (t.hour() >= LIGHT_ON_HOUR && t.hour() < LIGHT_OFF_HOUR) ? 1 : 0;
+}
+
+void updateFan(uint16_t co2, float temp) {
+    desired[CH_FAN] = (co2 > CO2_LIMIT || temp > TEMP_HIGH) ? 1 : 0;
+}
+
+void updateValve(unsigned long ms, int soilPct) {
+    switch (valveStep) {
+        case V_IDLE:
+            if (soilPct < SOIL_DRY_PERCENT) { valveStep = V_OPEN; valveMarkMs = ms; }
+            break;
+        case V_OPEN:
+            if (ms - valveMarkMs >= VALVE_ON_MS) { valveStep = V_WAIT; valveMarkMs = ms; }
+            break;
+        case V_WAIT:
+            if (ms - valveMarkMs >= VALVE_WAIT_MS) { valveStep = V_IDLE; }
+            break;
+    }
+    desired[CH_VALVE] = (valveStep == V_OPEN) ? 1 : 0;
+}
+
+void updatePTC(float temp) {
+    if (!desired[CH_PTC] && temp < TEMP_LOW)                    desired[CH_PTC] = 1;
+    else if (desired[CH_PTC] && temp > (TEMP_LOW + PTC_HYSTERESIS)) desired[CH_PTC] = 0;
+}
+
+/* --- Write relays (change-detect, respect override) --- */
+void writeRelays() {
+    for (uint8_t ch = 0; ch < CH_COUNT; ch++) {
+        if (mode[ch] == MODE_OFF) continue;           // held OFF by PD
+        if (desired[ch] != current[ch] || firstWrite) {
+            relay.relayWrite(ch, desired[ch]);
+            current[ch] = desired[ch];
+        }
+    }
+    firstWrite = false;
+}
+
+/* --- Print two-digit number with leading zero --- */
+/* Manual timestamp to avoid String heap allocation (fragmentation on AVR) */
+void print2d(uint8_t v) {
+    if (v < 10) Serial.print('0');
+    Serial.print(v);
+}
+
+/* --- Log one line to PD --- */
+void logToPD(const DateTime& t, float temp, uint16_t co2, float hum, int soil) {
+    uint32_t ssm = t.unixtime() % 86400UL;
+
+    Serial.print(t.year());  Serial.print('-');
+    print2d(t.month());      Serial.print('-');
+    print2d(t.day());        Serial.print('T');
+    print2d(t.hour());       Serial.print(':');
+    print2d(t.minute());     Serial.print(':');
+    print2d(t.second());     Serial.print(' ');
+
+    Serial.print(ssm);       Serial.print(' ');
+    Serial.print(temp, 2);   Serial.print(' ');
+    Serial.print(co2);       Serial.print(' ');
+    Serial.print(hum, 2);    Serial.print(' ');
+    Serial.println(soil);
+}
+
+/* ========== SETUP ========== */
 void setup() {
-
     Serial.begin(115200);
-    while (!Serial) delay(100);
-
     Wire.begin();
 
-    // RTC init
     if (!rtc.begin()) {
-        Serial.println("Couldn't find RTC");
-        while (1);
+        while (1) {}
+    }
+    if (rtc.lostPower()) {
+        rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
     }
 
-    sensor.begin(Wire, SCD41_I2C_ADDR_62);
+    scd4x.begin(Wire, SCD41_I2C_ADDR_62);
     delay(30);
-
-    sensor.wakeUp();
-    sensor.stopPeriodicMeasurement();
-    sensor.reinit();
-    sensor.startPeriodicMeasurement();
+    scd4x.wakeUp();
+    scd4x.stopPeriodicMeasurement();
+    scd4x.reinit();
+    scd4x.startPeriodicMeasurement();
 
     relay.begin();
-    relay.Init(1);  // synchronous mode
+    relay.Init(1);
     relay.relayAll(0);
 }
 
-/* ---------- LOOP ---------- */
+/* ========== LOOP ========== */
 void loop() {
 
-    // --- Relative time for Arduino tasks ---
-    unsigned long now = millis();
+    handleSerial();
 
-    // --- Absolute time from RTC ---
-    DateTime now_rtc = rtc.now();
+    unsigned long ms = millis();
+    if (ms - lastSampleMs < SAMPLE_MS) { lowPowerSleep(); return; }
+    lastSampleMs = ms;
 
-    /* ---------- WAIT FOR NEXT SAMPLE ---------- */
-    if (now - lastSampleTime < SAMPLE_INTERVAL) {
-        lowPowerSleep();   // save power while idle
-        return;
-    }
-    lastSampleTime = now;
+    DateTime t = rtc.now();
 
-    /* ---------- READ SENSOR ---------- */
-    bool dataReady = false;
-    uint16_t co2Concentration = 0;
-    float temperature = 0.0;
-    float relativeHumidity = 0.0;
+    /* --- Read soil (always available) --- */
+    int soil = map(analogRead(SOIL_PIN), SOIL_AIR_VALUE, SOIL_WATER_VALUE, 0, 100);
+    soil = constrain(soil, 0, 100);
 
-    error = sensor.getDataReadyStatus(dataReady);
-    if (!dataReady) return;
+    /* --- Sensor-independent control --- */
+    updateLight(t);
+    updateValve(ms, soil);
 
-    error = sensor.readMeasurement(co2Concentration, temperature, relativeHumidity);
-    if (error != NO_ERROR) return;
+    /* --- Read SCD41 --- */
+    bool     dataReady = false;
+    uint16_t co2 = 0;
+    float    temp = 0.0f;
+    float    hum  = 0.0f;
+    bool     sensorOk = false;
 
-    /* ---------- FAN CONTROL ---------- */
-    fanState = (co2Concentration > CO2_CONC_LIM || temperature > TEMP_HIGH_LIM);
-
-    /* ---------- SOIL MOISTURE ---------- */
-    int soilMoistureValue = analogRead(SOIL_PIN);
-    int soilMoisturePct = map(soilMoistureValue, MSTR_AIR_VAL, MSTR_WATER_VAL, 0, 100);
-    soilMoisturePct = constrain(soilMoisturePct, 0, 100);
-
-    /* ---------- VALVE STATE MACHINE ---------- */
-    switch (valveState) {
-        case 0: // IDLE
-            if (soilMoisturePct < MSTR_DRY_TH) {
-                valveState = 1;
-                valveStartTime = now;
-            }
-            break;
-
-        case 1: // VALVE OPEN
-            if (now - valveStartTime >= VALVE_ON_TIME) {
-                valveState = -1;
-                valveStartTime = now;
-            }
-            break;
-
-        case -1: // LOCKOUT
-            if (now - valveStartTime >= VALVE_LOCK_TIME) {
-                valveState = 0;
-            }
-            break;
+    if (scd4x.getDataReadyStatus(dataReady) == NO_ERROR && dataReady) {
+        if (scd4x.readMeasurement(co2, temp, hum) == NO_ERROR) {
+            sensorOk = true;
+        }
     }
 
-    /* ---------- RELAY UPDATES ---------- */
-    if (fanState != lastFanState) {
-        relay.relayWrite(FAN_CH, fanState);
-        lastFanState = fanState;
+    /* --- Sensor-dependent control --- */
+    if (sensorOk) {
+        updateFan(co2, temp);
+        updatePTC(temp);
+    } else {
+        desired[CH_PTC] = 0;       // heater OFF — don't run blind
     }
 
-    int valveRelayState = (valveState == 1);
-    if (valveRelayState != lastValveRelay) {
-        relay.relayWrite(VALVE_CH, valveRelayState);
-        lastValveRelay = valveRelayState;
+    /* --- Apply to relays --- */
+    writeRelays();
+
+    /* --- Send data to Pure Data --- */
+    if (sensorOk) {
+        logToPD(t, temp, co2, hum, soil);
     }
-
-    /* ---------- LIGHT SCHEDULE (RTC) ---------- */
-    lightState = (now_rtc.hour() >= LIGHT_ON_HOUR && now_rtc.hour() < LIGHT_OFF_HOUR);
-
-    if (lightState != lastLightState) {
-        relay.relayWrite(LIGHT_CH, lightState ? 1 : 0);
-        lastLightState = lightState;
-    }
-
-    /* ---------- PTC HEATER CONTROL WITH HYSTERESIS ---------- */
-    // Turn ON if temp < TEMP_LOW_LIM
-    // Turn OFF if temp > TEMP_LOW_LIM + 1.0 °C (hysteresis)
-    if (!ptcState && temperature < TEMP_LOW_LIM) {
-        ptcState = true;
-    } else if (ptcState && temperature > (TEMP_LOW_LIM + 1.0)) {
-        ptcState = false;
-    }
-
-    if (ptcState != lastPTCState) {
-        relay.relayWrite(PTC_CH, ptcState ? 1 : 0);
-        lastPTCState = ptcState;
-    }
-
-    uint32_t ssm = now_rtc.unixtime() % 86400;  // seconds since midnight
-
-    /* ---------- PURE DATA LOG OUTPUT ---------- */
-    Serial.print(now_rtc.timestamp()); Serial.print(' ');  // timestamp YYYY-MM-DDTHH:MM:SS
-    Serial.print(ssm); Serial.print(' '); // seconds since midnight
-    Serial.print(temperature); Serial.print(' ');
-    Serial.print(co2Concentration); Serial.print(' ');
-    Serial.print(relativeHumidity); Serial.print(' ');
-    Serial.println(soilMoisturePct);
 }
